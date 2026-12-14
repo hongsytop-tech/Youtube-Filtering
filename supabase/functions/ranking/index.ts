@@ -94,8 +94,66 @@ function parseItems(items: any[]): any[] {
       likeCount: +(st.likeCount ?? 0),
       commentCount: +(st.commentCount ?? 0),
       thumbnailUrl: th.medium?.url ?? th.high?.url ?? th.default?.url ?? "",
+      // Language hints used by the max-collect "국내 영상만" filter.
+      audioLanguage: s.defaultAudioLanguage ?? s.defaultLanguage ?? "",
     };
   });
+}
+
+// --- "국내 영상만" (local-only) filter ------------------------------------
+// search.list?regionCode only means "viewable in that region", so a
+// view-count search in KR is dominated by global mega-hits. We keep a video
+// only when something actually ties it to the region.
+
+/// Main language of each supported region (see lib/.../regions.dart).
+const REGION_LANG: Record<string, string> = {
+  KR: "ko", US: "en", JP: "ja", GB: "en", DE: "de", FR: "fr", IN: "hi",
+  BR: "pt", CA: "en", AU: "en", MX: "es", ES: "es", IT: "it", RU: "ru",
+  ID: "id", VN: "vi", TH: "th", TW: "zh", HK: "zh", SG: "en",
+};
+
+/// Scripts that are distinctive enough to identify the language from a
+/// title. Latin-script languages have no entry and rely on the other signals.
+const LANG_SCRIPT: Record<string, RegExp> = {
+  ko: /[\uAC00-\uD7A3]/,
+  ja: /[\u3040-\u30FF]/, // kana (kanji alone would also match Chinese)
+  zh: /[\u4E00-\u9FFF]/,
+  th: /[\u0E00-\u0E7F]/,
+  ru: /[\u0400-\u04FF]/,
+  hi: /[\u0900-\u097F]/,
+  vi: /[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữự]/i,
+};
+
+/// Country set on each channel (snippet.country; often unset). 1 unit / 50.
+async function channelCountries(
+  call: Caller,
+  channelIds: string[],
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const ids = [...new Set(channelIds.filter(Boolean))];
+  for (let i = 0; i < ids.length; i += 50) {
+    const data = await call(
+      `channels?part=snippet&maxResults=50&id=${ids.slice(i, i + 50).join(",")}`,
+    );
+    for (const c of data.items ?? []) {
+      out.set(c.id, String(c.snippet?.country ?? "").toUpperCase());
+    }
+  }
+  return out;
+}
+
+/// Does anything tie this video to [region]? Any one signal is enough:
+/// the channel's country, the video's declared audio/default language, or
+/// (for distinctive scripts) its original title / channel name. Hydrated
+/// titles are not localized (no hl), so a Hangul title means a Korean upload.
+function isLocal(v: any, region: string, country: string | undefined): boolean {
+  const lang = REGION_LANG[region];
+  if (!lang) return true; // unknown region → don't filter
+  if (country && country === region) return true;
+  const declared = String(v.audioLanguage ?? "").toLowerCase().split(/[-_]/)[0];
+  if (declared === lang) return true;
+  const script = LANG_SCRIPT[lang];
+  return !!script && script.test(`${v.title} ${v.channelTitle}`);
 }
 
 class AllKeysExhausted extends Error {}
@@ -216,6 +274,9 @@ async function searchByViews(
     });
     if (categoryId) p.set("videoCategoryId", categoryId);
     if (publishedAfter) p.set("publishedAfter", publishedAfter);
+    // Bias toward the region's language (a hint, not a filter).
+    const lang = REGION_LANG[region];
+    if (lang) p.set("relevanceLanguage", lang);
     if (pageToken) p.set("pageToken", pageToken);
     const data = await call(`search?${p}`);
     for (const it of data.items ?? []) {
@@ -306,6 +367,10 @@ Deno.serve(async (req) => {
           "Z",
         );
       const want = Math.max(1, Math.min(max, 200));
+      // 국내 영상만 (default on): search backfill keeps only videos tied to the
+      // region. The mostPopular seed is already YouTube's regional chart.
+      const localOnly = body.localOnly !== false;
+      let droppedForeign = 0;
       const byId = new Map<string, any>();
       // Why the list may come back short — returned as `warning` so a failed
       // backfill (e.g. quota) is visible instead of silently leaving only the
@@ -355,11 +420,22 @@ Deno.serve(async (req) => {
             categoryId,
             dur,
             publishedAfter,
-            (want - have) * 2 + 10,
+            // Over-fetch when filtering: many top-viewed hits are foreign.
+            (want - have) * (localOnly ? 4 : 2) + 10,
           );
           const fresh = ids.filter((id) => !byId.has(id));
           if (fresh.length > 0) {
-            for (const v of await hydrate(call, fresh)) {
+            const hydrated = await hydrate(call, fresh);
+            const countries = localOnly
+              ? await channelCountries(call, hydrated.map((v) => v.channelId))
+              : new Map<string, string>();
+            for (const v of hydrated) {
+              if (
+                localOnly && !isLocal(v, region, countries.get(v.channelId))
+              ) {
+                droppedForeign++;
+                continue;
+              }
               byId.set(v.videoId, v);
               fromSearch++;
             }
@@ -383,12 +459,15 @@ Deno.serve(async (req) => {
       const videos = list.slice(0, want);
       const resp: Record<string, unknown> = {
         videos,
-        stats: { fromChart, fromSearch, returned: videos.length },
+        stats: { fromChart, fromSearch, droppedForeign, returned: videos.length },
       };
       if (notes.length > 0) {
         resp.warning = notes.join(" / ");
       } else if (videos.length < want) {
         resp.warning = `조건에 맞는 영상이 ${videos.length}개뿐입니다` +
+          (localOnly && droppedForeign > 0
+            ? ` (해외 영상 ${droppedForeign}개 제외됨)`
+            : "") +
           (days !== null ? ` — 검색 기간(최근 ${days}일)을 늘려보세요.` : ".");
       }
       return json(resp);

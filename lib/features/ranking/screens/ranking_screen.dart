@@ -44,6 +44,7 @@ Future<RankResult> fetchRanking({
   required String categoryId,
   required int count,
   int? withinDays, // max only; null = 기간 제한 없음
+  bool localOnly = true, // max only; drop foreign videos from the backfill
 }) async {
   try {
     final res = await SupabaseService.client.functions.invoke('ranking',
@@ -53,6 +54,7 @@ Future<RankResult> fetchRanking({
           'categoryId': categoryId,
           'max': count,
           if (max) 'publishedWithinDays': withinDays,
+          if (max) 'localOnly': localOnly,
         });
     final data = res.data as Map?;
     final list = (data?['videos'] as List?) ?? const [];
@@ -80,6 +82,19 @@ Future<RankResult> fetchRanking({
   } catch (e) {
     return (videos: <RankVideo>[], warning: null, error: '가져오기 실패: $e');
   }
+}
+
+/// 국내 영상만 — max-collect only. regionCode alone just means "viewable in
+/// that region", so the view-count backfill is full of global hits.
+Widget _localOnlyChip(bool value, ValueChanged<bool> onChanged) {
+  return FilterChip(
+    label: const Text('국내 영상만'),
+    avatar: const Icon(Icons.flag_outlined, size: 18),
+    selected: value,
+    showCheckmark: false,
+    visualDensity: VisualDensity.compact,
+    onSelected: onChanged,
+  );
 }
 
 /// Amber notice for a partial result (shown above the list).
@@ -181,6 +196,8 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab>
   String _source = 'max'; // max | popular
   // 최대 수집 모드의 검색 기간. null = 전체(기간 제한 없음).
   int? _withinDays = 90; // 30 | 90 | 365 | null
+  // 최대 수집: 조회수 검색 보강분에서 해외 영상 제외 (기본 켜짐).
+  bool _localOnly = true;
   // 인기차트(mostPopular)를 한 번 받아와 길이로 나눠서 보여준다.
   // 전체(모든 인기 영상) / 일반(4분 이상) / 쇼츠(4분 미만) — 순수 화면 필터.
   String _mode = 'all'; // all | regular | shorts
@@ -227,7 +244,7 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab>
   }
 
   String get _cacheKey => _source == 'max'
-      ? 'max|$_region|$_category|${_withinDays ?? 'all'}|$_count'
+      ? 'max|$_region|$_category|${_withinDays ?? 'all'}|$_count|$_localOnly'
       : 'popular|$_region|$_category|$_count';
 
   /// Change a fetch condition, then show the results already fetched for the
@@ -261,6 +278,7 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab>
       categoryId: _category,
       count: _count,
       withinDays: _withinDays,
+      localOnly: _localOnly,
     );
     if (r.videos.isNotEmpty) _cache[key] = r;
     if (!mounted) return;
@@ -359,6 +377,9 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab>
               if (_source == 'max')
                 _withinDaysDropdown(
                     _withinDays, (v) => _setCondition(() => _withinDays = v)),
+              if (_source == 'max')
+                _localOnlyChip(
+                    _localOnly, (v) => _setCondition(() => _localOnly = v)),
               _countDropdown(_count, (v) => _setCondition(() => _count = v)),
               FilledButton(
                 onPressed: _loading ? null : _fetch,
@@ -954,6 +975,7 @@ class _CategoryVideosSheetState extends ConsumerState<_CategoryVideosSheet> {
   // 조회수 검색으로 보강해야 목록다운 목록이 나온다.
   String _source = 'max'; // max | popular
   int? _withinDays = 90;
+  bool _localOnly = true;
   String _filter = 'all'; // all | regular | shorts (인기차트 모드 전용)
   bool _loading = true;
   String? _error;
@@ -994,6 +1016,7 @@ class _CategoryVideosSheetState extends ConsumerState<_CategoryVideosSheet> {
       categoryId: widget.categoryId,
       count: 50,
       withinDays: _withinDays,
+      localOnly: _localOnly,
     );
     if (!mounted || req != _req) return;
     setState(() {
@@ -1048,6 +1071,11 @@ class _CategoryVideosSheetState extends ConsumerState<_CategoryVideosSheet> {
                 if (_source == 'max')
                   _withinDaysDropdown(_withinDays, (v) {
                     _withinDays = v;
+                    _fetch();
+                  }),
+                if (_source == 'max')
+                  _localOnlyChip(_localOnly, (v) {
+                    _localOnly = v;
                     _fetch();
                   }),
                 if (_source == 'popular' && _videos.isNotEmpty)
