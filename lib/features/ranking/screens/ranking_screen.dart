@@ -446,12 +446,29 @@ class _VideoRow extends StatelessWidget {
                   ],
                 ),
               ),
-              IconButton(
-                iconSize: 20,
-                visualDensity: VisualDensity.compact,
-                icon: Icon(fav ? Icons.star : Icons.star_border,
-                    color: fav ? Colors.amber : null),
-                onPressed: onFav,
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    iconSize: 20,
+                    visualDensity: VisualDensity.compact,
+                    tooltip: '링크 복사',
+                    icon: const Icon(Icons.link),
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: v.watchUrl));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('링크를 복사했습니다.')),
+                      );
+                    },
+                  ),
+                  IconButton(
+                    iconSize: 20,
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(fav ? Icons.star : Icons.star_border,
+                        color: fav ? Colors.amber : null),
+                    onPressed: onFav,
+                  ),
+                ],
               ),
             ],
           ),
