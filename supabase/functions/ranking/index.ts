@@ -341,10 +341,13 @@ Deno.serve(async (req) => {
         }
       }
 
-      // 3) Safety net: drop Shorts (0 < duration <= 60s). duration==0 is a
-      //    live / upcoming video, so let it through.
+      // 3) Safety net: drop Shorts. The app flags anything under 4min (<240s)
+      //    as a Short (RankVideo.isShort), and the mostPopular seed can carry
+      //    61–239s clips that the duration-bucketed search never would, so
+      //    match that threshold here. duration==0 is a live/upcoming video,
+      //    so let it through.
       const list = [...byId.values()].filter(
-        (v) => !(v.durationSeconds > 0 && v.durationSeconds <= 60),
+        (v) => !(v.durationSeconds > 0 && v.durationSeconds < 240),
       );
       // 4) Rank by view count, cut to the requested count.
       list.sort((a, b) => b.viewCount - a.viewCount);
