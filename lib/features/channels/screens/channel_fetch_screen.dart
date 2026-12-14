@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/supabase/supabase_service.dart';
+import '../../../core/utils/upload_date.dart';
 import '../../favorites/models/saved_video.dart';
 import '../../favorites/providers/favorites_providers.dart';
 import '../../feed/providers/video_states_providers.dart';
@@ -401,6 +402,17 @@ class _ChannelFetchScreenState extends ConsumerState<ChannelFetchScreen> {
                           if (v.durationSeconds > 0)
                             Text(_fmtDur(v.durationSeconds),
                                 style: Theme.of(context).textTheme.labelSmall),
+                          if (v.durationSeconds > 0 && v.publishedAt != null)
+                            Text('  ·  ',
+                                style: Theme.of(context).textTheme.labelSmall),
+                          if (v.publishedAt != null)
+                            Flexible(
+                              child: Text(fmtUploadDate(v.publishedAt),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style:
+                                      Theme.of(context).textTheme.labelSmall),
+                            ),
                         ],
                       ),
                     ],

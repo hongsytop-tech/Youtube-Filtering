@@ -6,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart' show FunctionException;
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/supabase/supabase_service.dart';
+import '../../../core/utils/upload_date.dart';
 import '../../favorites/models/saved_video.dart';
 import '../../favorites/providers/favorites_providers.dart';
 import '../../feed/providers/video_states_providers.dart';
@@ -573,6 +574,11 @@ class _VideoRow extends StatelessWidget {
                       '💬 ${fmtCount(v.comments)}  ⏱ ${fmtDur(v.duration)}',
                       style: Theme.of(context).textTheme.labelSmall,
                     ),
+                    if (v.published != null)
+                      Text(
+                        '📅 ${fmtUploadDate(v.published)}',
+                        style: Theme.of(context).textTheme.labelSmall,
+                      ),
                   ],
                 ),
               ),
