@@ -2,6 +2,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:supabase_flutter/supabase_flutter.dart' show FunctionException;
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/supabase/supabase_service.dart';
@@ -28,6 +29,86 @@ String fmtDur(int s) {
 
 Future<void> _open(String url) =>
     launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+
+/// One ranking fetch: the videos, an optional `warning` (why the list may be
+/// short, e.g. the view-count backfill hit the API quota) and an `error` when
+/// nothing could be shown.
+typedef RankResult = ({List<RankVideo> videos, String? warning, String? error});
+
+/// Fetch ranked videos. [max] = 최대 수집 (인기차트 + 조회수 검색 보강, 쇼츠 제외);
+/// otherwise the plain 인기차트, which YouTube curates down to a handful of
+/// videos for narrow categories (e.g. 과학기술).
+Future<RankResult> fetchRanking({
+  required bool max,
+  required String region,
+  required String categoryId,
+  required int count,
+  int? withinDays, // max only; null = 기간 제한 없음
+}) async {
+  try {
+    final res = await SupabaseService.client.functions.invoke('ranking',
+        body: <String, dynamic>{
+          'mode': max ? 'popularMax' : 'popular',
+          'regionCode': region,
+          'categoryId': categoryId,
+          'max': count,
+          if (max) 'publishedWithinDays': withinDays,
+        });
+    final data = res.data as Map?;
+    final list = (data?['videos'] as List?) ?? const [];
+    final videos =
+        list.map((e) => RankVideo(Map<String, dynamic>.from(e))).toList();
+    return (
+      videos: videos,
+      warning: data?['warning'] as String?,
+      error: videos.isEmpty
+          ? ((data?['detail'] as String?) ?? '결과가 없습니다.')
+          : null,
+    );
+  } on FunctionException catch (e) {
+    // Surface the server's own explanation (quota, bad_mode = 함수 미배포 등).
+    final d = e.details;
+    var msg = d is Map ? '${d['detail'] ?? d['error'] ?? ''}' : '${d ?? ''}';
+    if (d is Map && d['error'] == 'bad_mode') {
+      msg = 'ranking 함수가 최신 버전이 아닙니다. Edge Functions에서 재배포해주세요.';
+    }
+    return (
+      videos: <RankVideo>[],
+      warning: null,
+      error: '가져오기 실패 (${e.status}): ${msg.isEmpty ? e : msg}',
+    );
+  } catch (e) {
+    return (videos: <RankVideo>[], warning: null, error: '가져오기 실패: $e');
+  }
+}
+
+/// Amber notice for a partial result (shown above the list).
+Widget _warningBanner(BuildContext context, String text) {
+  final cs = Theme.of(context).colorScheme;
+  return Container(
+    width: double.infinity,
+    margin: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+    decoration: BoxDecoration(
+      color: cs.tertiaryContainer,
+      borderRadius: BorderRadius.circular(8),
+    ),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(Icons.info_outline, size: 16, color: cs.onTertiaryContainer),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(text,
+              style: Theme.of(context)
+                  .textTheme
+                  .bodySmall
+                  ?.copyWith(color: cs.onTertiaryContainer)),
+        ),
+      ],
+    ),
+  );
+}
 
 class RankVideo {
   RankVideo(this.j);
@@ -110,7 +191,8 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab>
   // Results per fetch condition, so going back to a category (or region /
   // period / count) already fetched shows its results again without another
   // API call. Lives as long as this tab does (kept alive across tabs).
-  final Map<String, List<RankVideo>> _cache = {};
+  final Map<String, RankResult> _cache = {};
+  String? _warning;
   String _sort = 'views';
   bool _desc = true;
   bool _loading = false;
@@ -137,7 +219,8 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab>
             .toList();
         if (!_categories.any((c) => c['id'] == _category)) {
           _category = '';
-          _videos = _cache[_cacheKey] ?? [];
+          _videos = _cache[_cacheKey]?.videos ?? [];
+          _warning = _cache[_cacheKey]?.warning;
         }
       });
     } catch (_) {/* categories are optional */}
@@ -153,7 +236,9 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab>
   void _setCondition(VoidCallback change) {
     setState(() {
       change();
-      _videos = _cache[_cacheKey] ?? [];
+      final hit = _cache[_cacheKey];
+      _videos = hit?.videos ?? [];
+      _warning = hit?.warning;
       _error = null;
     });
   }
@@ -167,45 +252,27 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab>
     setState(() {
       _loading = true;
       _error = null;
+      _warning = null;
       _videos = [];
     });
-    try {
-      // 최대 수집 모드는 인기차트 + 조회수 검색 보강(쇼츠 제외), 인기차트 모드는 한 방.
-      final body = _source == 'max'
-          ? <String, dynamic>{
-              'mode': 'popularMax',
-              'regionCode': _region,
-              'categoryId': _category,
-              'max': _count,
-              'publishedWithinDays': _withinDays, // null = 기간 제한 없음
-            }
-          : <String, dynamic>{
-              'mode': 'popular',
-              'regionCode': _region,
-              'categoryId': _category,
-              'max': _count,
-            };
-      final res =
-          await SupabaseService.client.functions.invoke('ranking', body: body);
-      final data = res.data as Map?;
-      final list = (data?['videos'] as List?) ?? const [];
-      final fetched =
-          list.map((e) => RankVideo(Map<String, dynamic>.from(e))).toList();
-      if (fetched.isNotEmpty) _cache[key] = fetched;
-      // The user may have switched condition while this was loading — keep the
-      // result cached for later but don't show it under the wrong condition.
-      if (!mounted || key != _cacheKey) return;
-      setState(() {
-        _videos = fetched;
-        if (_videos.isEmpty) {
-          _error = (data?['detail'] as String?) ?? '결과가 없습니다.';
-        }
-      });
-    } catch (e) {
-      setState(() => _error = '가져오기 실패: $e');
-    } finally {
-      if (mounted) setState(() => _loading = false);
-    }
+    final r = await fetchRanking(
+      max: _source == 'max',
+      region: _region,
+      categoryId: _category,
+      count: _count,
+      withinDays: _withinDays,
+    );
+    if (r.videos.isNotEmpty) _cache[key] = r;
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      // The user may have switched condition while this was loading — keep
+      // the result cached for later but don't show it under the wrong one.
+      if (key != _cacheKey) return;
+      _videos = r.videos;
+      _warning = r.warning;
+      _error = r.error;
+    });
   }
 
   List<RankVideo> get _sorted {
@@ -336,6 +403,8 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab>
               ],
             ),
           ),
+        if (_warning != null && _videos.isNotEmpty)
+          _warningBanner(context, _warning!),
         if (_error != null)
           Padding(
             padding: const EdgeInsets.all(16),
@@ -881,9 +950,14 @@ class _CategoryVideosSheet extends ConsumerStatefulWidget {
 
 class _CategoryVideosSheetState extends ConsumerState<_CategoryVideosSheet> {
   List<RankVideo> _videos = [];
-  String _filter = 'all'; // all | regular | shorts
+  // 기본은 최대 수집: 좁은 카테고리(과학기술 등)는 인기차트가 3~15개뿐이라
+  // 조회수 검색으로 보강해야 목록다운 목록이 나온다.
+  String _source = 'max'; // max | popular
+  int? _withinDays = 90;
+  String _filter = 'all'; // all | regular | shorts (인기차트 모드 전용)
   bool _loading = true;
   String? _error;
+  String? _warning;
 
   List<RankVideo> get _shown {
     final hidden = ref.read(hiddenVideosProvider);
@@ -904,26 +978,30 @@ class _CategoryVideosSheetState extends ConsumerState<_CategoryVideosSheet> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _fetch());
   }
 
+  int _req = 0; // drop responses superseded by a newer condition
+
   Future<void> _fetch() async {
-    try {
-      final res = await SupabaseService.client.functions.invoke('ranking',
-          body: {
-            'mode': 'popular',
-            'regionCode': widget.region,
-            'categoryId': widget.categoryId,
-            'max': 50,
-          });
-      final list = (res.data as Map?)?['videos'] as List? ?? const [];
-      setState(() {
-        _videos =
-            list.map((e) => RankVideo(Map<String, dynamic>.from(e))).toList();
-        if (_videos.isEmpty) _error = '결과가 없습니다.';
-      });
-    } catch (e) {
-      setState(() => _error = '가져오기 실패: $e');
-    } finally {
-      if (mounted) setState(() => _loading = false);
-    }
+    final req = ++_req;
+    setState(() {
+      _loading = true;
+      _error = null;
+      _warning = null;
+      _videos = [];
+    });
+    final r = await fetchRanking(
+      max: _source == 'max',
+      region: widget.region,
+      categoryId: widget.categoryId,
+      count: 50,
+      withinDays: _withinDays,
+    );
+    if (!mounted || req != _req) return;
+    setState(() {
+      _loading = false;
+      _videos = r.videos;
+      _warning = r.warning;
+      _error = r.error;
+    });
   }
 
   @override
@@ -945,21 +1023,51 @@ class _CategoryVideosSheetState extends ConsumerState<_CategoryVideosSheet> {
                     .titleMedium
                     ?.copyWith(fontWeight: FontWeight.w700)),
           ),
-          if (_videos.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: SegmentedButton<String>(
-                style: const ButtonStyle(
-                    visualDensity: VisualDensity.compact),
-                segments: const [
-                  ButtonSegment(value: 'all', label: Text('전체')),
-                  ButtonSegment(value: 'regular', label: Text('일반')),
-                  ButtonSegment(value: 'shorts', label: Text('쇼츠')),
-                ],
-                selected: {_filter},
-                onSelectionChanged: (s) => setState(() => _filter = s.first),
-              ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                SegmentedButton<String>(
+                  style: const ButtonStyle(
+                      visualDensity: VisualDensity.compact),
+                  segments: const [
+                    ButtonSegment(
+                        value: 'max', label: Text('🚀 최대 수집 (쇼츠 제외)')),
+                    ButtonSegment(value: 'popular', label: Text('인기차트')),
+                  ],
+                  selected: {_source},
+                  onSelectionChanged: (s) {
+                    _source = s.first;
+                    if (_source == 'max') _filter = 'all';
+                    _fetch();
+                  },
+                ),
+                if (_source == 'max')
+                  _withinDaysDropdown(_withinDays, (v) {
+                    _withinDays = v;
+                    _fetch();
+                  }),
+                if (_source == 'popular' && _videos.isNotEmpty)
+                  SegmentedButton<String>(
+                    style: const ButtonStyle(
+                        visualDensity: VisualDensity.compact),
+                    segments: const [
+                      ButtonSegment(value: 'all', label: Text('전체')),
+                      ButtonSegment(value: 'regular', label: Text('일반')),
+                      ButtonSegment(value: 'shorts', label: Text('쇼츠')),
+                    ],
+                    selected: {_filter},
+                    onSelectionChanged: (s) =>
+                        setState(() => _filter = s.first),
+                  ),
+              ],
             ),
+          ),
+          if (_warning != null && _videos.isNotEmpty)
+            _warningBanner(context, _warning!),
           if (_loading)
             const Padding(
               padding: EdgeInsets.all(24),

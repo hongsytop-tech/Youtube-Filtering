@@ -307,37 +307,66 @@ Deno.serve(async (req) => {
         );
       const want = Math.max(1, Math.min(max, 200));
       const byId = new Map<string, any>();
+      // Why the list may come back short — returned as `warning` so a failed
+      // backfill (e.g. quota) is visible instead of silently leaving only the
+      // handful of curated chart videos.
+      const notes: string[] = [];
+      const describe = (e: unknown): string => {
+        const t = String(e);
+        if (t.includes("quotaExceeded") || t.includes("dailyLimitExceeded")) {
+          return "YouTube API 일일 할당량 초과 (검색은 1회 100 units). " +
+            "내일 다시 시도하거나 YT_DATA_API_KEYS에 키를 추가하세요.";
+        }
+        return t.slice(0, 160);
+      };
+      let fromChart = 0;
+      let fromSearch = 0;
 
       // 1) mostPopular (curated). Narrow categories may 404 → ignore & fill.
       try {
         for (const v of await popular(call, region, categoryId, want, hl)) {
           byId.set(v.videoId, v);
         }
+        fromChart = byId.size;
       } catch (e) {
         if (e instanceof AllKeysExhausted) throw e;
-        // videoChartNotFound / notFound → rely on search backfill only.
+        // videoChartNotFound / notFound is normal for narrow categories →
+        // rely on search backfill only. Anything else is worth reporting.
+        const t = String(e);
+        if (!t.includes("videoChartNotFound") && !t.includes("notFound")) {
+          notes.push(`인기차트 실패: ${describe(e)}`);
+        }
       }
 
       // 2) Backfill by view count, Shorts-free: medium (4–20m) then long (>20m).
+      // Count only what survives the Shorts filter, since that's what the
+      // user is short of.
+      const usable = () =>
+        [...byId.values()].filter((v) =>
+          !(v.durationSeconds > 0 && v.durationSeconds < 240)
+        ).length;
       for (const dur of ["medium", "long"]) {
-        if (byId.size >= want) break;
-        let ids: string[] = [];
+        const have = usable();
+        if (have >= want) break;
         try {
-          ids = await searchByViews(
+          const ids = await searchByViews(
             call,
             region,
             categoryId,
             dur,
             publishedAfter,
-            (want - byId.size) * 2 + 10,
+            (want - have) * 2 + 10,
           );
+          const fresh = ids.filter((id) => !byId.has(id));
+          if (fresh.length > 0) {
+            for (const v of await hydrate(call, fresh)) {
+              byId.set(v.videoId, v);
+              fromSearch++;
+            }
+          }
         } catch (e) {
           if (e instanceof AllKeysExhausted) throw e;
-          ids = [];
-        }
-        const fresh = ids.filter((id) => !byId.has(id));
-        if (fresh.length > 0) {
-          for (const v of await hydrate(call, fresh)) byId.set(v.videoId, v);
+          notes.push(`조회수 검색 보강(${dur}) 실패: ${describe(e)}`);
         }
       }
 
@@ -351,7 +380,18 @@ Deno.serve(async (req) => {
       );
       // 4) Rank by view count, cut to the requested count.
       list.sort((a, b) => b.viewCount - a.viewCount);
-      return json({ videos: list.slice(0, want) });
+      const videos = list.slice(0, want);
+      const resp: Record<string, unknown> = {
+        videos,
+        stats: { fromChart, fromSearch, returned: videos.length },
+      };
+      if (notes.length > 0) {
+        resp.warning = notes.join(" / ");
+      } else if (videos.length < want) {
+        resp.warning = `조건에 맞는 영상이 ${videos.length}개뿐입니다` +
+          (days !== null ? ` — 검색 기간(최근 ${days}일)을 늘려보세요.` : ".");
+      }
+      return json(resp);
     }
 
     if (mode === "shorts") {
