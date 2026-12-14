@@ -182,11 +182,53 @@ async function hydrate(call: Caller, ids: string[]): Promise<any[]> {
   for (let i = 0; i < ids.length; i += 50) {
     const chunk = ids.slice(i, i + 50);
     const data = await call(
-      `videos?part=snippet,statistics,contentDetails&maxResults=50&id=${chunk.join(",")}`,
+      `videos?part=snippet,statistics,contentDetails,topicDetails&maxResults=50&id=${chunk.join(",")}`,
     );
     out.push(...parseItems(data.items ?? []));
   }
   return out;
+}
+
+/// Page through search.list?order=viewCount for a given duration bucket,
+/// collecting unique video ids. Used by the max-collect mode to top up a thin
+/// mostPopular list. Shorts are kept out at the source by videoDuration.
+async function searchByViews(
+  call: Caller,
+  region: string,
+  categoryId: string,
+  videoDuration: string, // "medium" (4–20m) | "long" (>20m)
+  publishedAfter: string | null,
+  need: number,
+): Promise<string[]> {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  let pageToken = "";
+  let guard = 0;
+  while (ids.length < need && guard < 6) {
+    guard++;
+    const p = new URLSearchParams({
+      part: "id",
+      type: "video",
+      order: "viewCount",
+      videoDuration,
+      regionCode: region,
+      maxResults: "50",
+    });
+    if (categoryId) p.set("videoCategoryId", categoryId);
+    if (publishedAfter) p.set("publishedAfter", publishedAfter);
+    if (pageToken) p.set("pageToken", pageToken);
+    const data = await call(`search?${p}`);
+    for (const it of data.items ?? []) {
+      const vid = it.id?.videoId;
+      if (vid && !seen.has(vid)) {
+        seen.add(vid);
+        ids.push(vid);
+      }
+    }
+    pageToken = data.nextPageToken ?? "";
+    if (!pageToken) break;
+  }
+  return ids;
 }
 
 Deno.serve(async (req) => {
@@ -246,6 +288,67 @@ Deno.serve(async (req) => {
 
     if (mode === "popular") {
       return json({ videos: await popular(call, region, categoryId, max, hl) });
+    }
+
+    // Maximum-collect (Shorts excluded): mostPopular curates only 5–15 videos
+    // for narrow categories, so top it up with search.list?order=viewCount
+    // (medium → long duration keeps Shorts out at the source), dedup, then a
+    // final <=60s safety filter. Good for analysis where more is better.
+    if (mode === "popularMax") {
+      const within = body.publishedWithinDays;
+      const days = (within === null || within === undefined || within === 0)
+        ? null
+        : Math.max(1, Math.min(3650, Number(within) || 90));
+      const publishedAfter = days === null
+        ? null
+        : new Date(Date.now() - days * 86400000).toISOString().replace(
+          /\.\d+Z$/,
+          "Z",
+        );
+      const want = Math.max(1, Math.min(max, 200));
+      const byId = new Map<string, any>();
+
+      // 1) mostPopular (curated). Narrow categories may 404 → ignore & fill.
+      try {
+        for (const v of await popular(call, region, categoryId, want, hl)) {
+          byId.set(v.videoId, v);
+        }
+      } catch (e) {
+        if (e instanceof AllKeysExhausted) throw e;
+        // videoChartNotFound / notFound → rely on search backfill only.
+      }
+
+      // 2) Backfill by view count, Shorts-free: medium (4–20m) then long (>20m).
+      for (const dur of ["medium", "long"]) {
+        if (byId.size >= want) break;
+        let ids: string[] = [];
+        try {
+          ids = await searchByViews(
+            call,
+            region,
+            categoryId,
+            dur,
+            publishedAfter,
+            (want - byId.size) * 2 + 10,
+          );
+        } catch (e) {
+          if (e instanceof AllKeysExhausted) throw e;
+          ids = [];
+        }
+        const fresh = ids.filter((id) => !byId.has(id));
+        if (fresh.length > 0) {
+          for (const v of await hydrate(call, fresh)) byId.set(v.videoId, v);
+        }
+      }
+
+      // 3) Safety net: drop Shorts (0 < duration <= 60s). duration==0 is a
+      //    live / upcoming video, so let it through.
+      const list = [...byId.values()].filter(
+        (v) => !(v.durationSeconds > 0 && v.durationSeconds <= 60),
+      );
+      // 4) Rank by view count, cut to the requested count.
+      list.sort((a, b) => b.viewCount - a.viewCount);
+      return json({ videos: list.slice(0, want) });
     }
 
     if (mode === "shorts") {

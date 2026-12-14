@@ -1,5 +1,6 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -86,6 +87,12 @@ class _VideoRankingTab extends ConsumerStatefulWidget {
 
 class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
   String _region = 'KR';
+  // 수집 소스. 기본은 '최대 수집(쇼츠 제외)' — 인기차트가 좁은 카테고리에서 5~15개만
+  // 주기 때문에 search.list(order=viewCount)로 보강해 더 많이 모은다.
+  // 'popular'는 기존 인기차트 한 방(쇼츠 포함).
+  String _source = 'max'; // max | popular
+  // 최대 수집 모드의 검색 기간. null = 전체(기간 제한 없음).
+  int? _withinDays = 90; // 30 | 90 | 365 | null
   // 인기차트(mostPopular)를 한 번 받아와 길이로 나눠서 보여준다.
   // 전체(모든 인기 영상) / 일반(4분 이상) / 쇼츠(4분 미만) — 순수 화면 필터.
   String _mode = 'all'; // all | regular | shorts
@@ -133,16 +140,23 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
       _videos = [];
     });
     try {
-      // 언제나 인기차트 한 방 — 쇼츠/일반은 받아온 목록을 길이로 나눠서 보여준다.
-      final res = await SupabaseService.client.functions.invoke(
-        'ranking',
-        body: {
-          'mode': 'popular',
-          'regionCode': _region,
-          'categoryId': _category,
-          'max': _count,
-        },
-      );
+      // 최대 수집 모드는 인기차트 + 조회수 검색 보강(쇼츠 제외), 인기차트 모드는 한 방.
+      final body = _source == 'max'
+          ? <String, dynamic>{
+              'mode': 'popularMax',
+              'regionCode': _region,
+              'categoryId': _category,
+              'max': _count,
+              'publishedWithinDays': _withinDays, // null = 기간 제한 없음
+            }
+          : <String, dynamic>{
+              'mode': 'popular',
+              'regionCode': _region,
+              'categoryId': _category,
+              'max': _count,
+            };
+      final res =
+          await SupabaseService.client.functions.invoke('ranking', body: body);
       final data = res.data as Map?;
       final list = (data?['videos'] as List?) ?? const [];
       setState(() {
@@ -204,22 +218,43 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
             runSpacing: 4,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              _regionDropdown(_region, (v) {
-                setState(() => _region = v);
-                _loadCategories();
-              }),
               SegmentedButton<String>(
                 style: const ButtonStyle(
                     visualDensity: VisualDensity.compact),
                 segments: const [
-                  ButtonSegment(value: 'all', label: Text('전체')),
-                  ButtonSegment(value: 'regular', label: Text('일반')),
-                  ButtonSegment(value: 'shorts', label: Text('쇼츠')),
+                  ButtonSegment(
+                      value: 'max', label: Text('🚀 최대 수집 (쇼츠 제외)')),
+                  ButtonSegment(value: 'popular', label: Text('인기차트')),
                 ],
-                selected: {_mode},
-                onSelectionChanged: (s) => setState(() => _mode = s.first),
+                selected: {_source},
+                onSelectionChanged: (s) => setState(() {
+                  _source = s.first;
+                  // 최대 수집은 쇼츠를 제외하므로 길이 필터를 '전체'로 되돌린다.
+                  if (_source == 'max') _mode = 'all';
+                }),
               ),
+              _regionDropdown(_region, (v) {
+                setState(() => _region = v);
+                _loadCategories();
+              }),
+              // 길이 필터(전체/일반/쇼츠)는 쇼츠가 섞이는 인기차트 모드에서만.
+              if (_source == 'popular')
+                SegmentedButton<String>(
+                  style: const ButtonStyle(
+                      visualDensity: VisualDensity.compact),
+                  segments: const [
+                    ButtonSegment(value: 'all', label: Text('전체')),
+                    ButtonSegment(value: 'regular', label: Text('일반')),
+                    ButtonSegment(value: 'shorts', label: Text('쇼츠')),
+                  ],
+                  selected: {_mode},
+                  onSelectionChanged: (s) => setState(() => _mode = s.first),
+                ),
               _categoryDropdown(),
+              // 검색 기간은 최대 수집 모드에서만 의미가 있다.
+              if (_source == 'max')
+                _withinDaysDropdown(
+                    _withinDays, (v) => setState(() => _withinDays = v)),
               _countDropdown(_count, (v) => setState(() => _count = v)),
               FilledButton(
                 onPressed: _loading ? null : _fetch,
@@ -301,6 +336,7 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
             },
           ),
         ),
+        if (_sorted.isNotEmpty) _LinkCopyBar(videos: _sorted),
       ],
     );
   }
@@ -578,6 +614,172 @@ Widget _countDropdown(int value, ValueChanged<int> onChanged) {
       DropdownMenuItem(value: 200, child: Text('200개')),
     ],
   );
+}
+
+/// 검색 기간(최대 수집 모드 전용). null = 전체(기간 제한 없음).
+Widget _withinDaysDropdown(int? value, ValueChanged<int?> onChanged) {
+  return DropdownButton<int?>(
+    value: value,
+    hint: const Text('검색 기간'),
+    onChanged: onChanged,
+    items: const [
+      DropdownMenuItem(value: 30, child: Text('최근 30일')),
+      DropdownMenuItem(value: 90, child: Text('최근 90일')),
+      DropdownMenuItem(value: 365, child: Text('최근 1년')),
+      DropdownMenuItem(value: null, child: Text('전체 기간')),
+    ],
+  );
+}
+
+/// 결과 아래에 붙는 링크 복사 바. 전체 링크를 한 번에 복사하거나, 모달에서
+/// 개별 영상을 골라 복사한다.
+class _LinkCopyBar extends StatelessWidget {
+  const _LinkCopyBar({required this.videos});
+  final List<RankVideo> videos;
+
+  void _copyAll(BuildContext context) {
+    final text = videos.map((v) => v.watchUrl).join('\n');
+    Clipboard.setData(ClipboardData(text: text));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('${videos.length}개 링크를 복사했습니다.')),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      elevation: 8,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+          child: Row(
+            children: [
+              const Text('📋 링크 복사',
+                  style: TextStyle(fontWeight: FontWeight.w600)),
+              const Spacer(),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.checklist, size: 18),
+                label: const Text('선택 복사'),
+                onPressed: () => showModalBottomSheet(
+                  context: context,
+                  isScrollControlled: true,
+                  showDragHandle: true,
+                  builder: (_) => _LinkPickerSheet(videos: videos),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.tonalIcon(
+                icon: const Icon(Icons.copy_all, size: 18),
+                label: Text('전체 복사 (${videos.length})'),
+                onPressed: () => _copyAll(context),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 개별 영상을 선택해 링크를 복사하는 모달. 라벨은 '순번. 제목 — 채널 (조회수)'.
+class _LinkPickerSheet extends StatefulWidget {
+  const _LinkPickerSheet({required this.videos});
+  final List<RankVideo> videos;
+  @override
+  State<_LinkPickerSheet> createState() => _LinkPickerSheetState();
+}
+
+class _LinkPickerSheetState extends State<_LinkPickerSheet> {
+  final Set<String> _sel = {};
+
+  void _copySelected() {
+    final text = widget.videos
+        .where((v) => _sel.contains(v.videoId))
+        .map((v) => v.watchUrl)
+        .join('\n');
+    Clipboard.setData(ClipboardData(text: text));
+    Navigator.of(context).pop();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('${_sel.length}개 링크를 복사했습니다.')),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final maxH = MediaQuery.of(context).size.height * 0.85;
+    final all = _sel.length == widget.videos.length;
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxH),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
+            child: Row(
+              children: [
+                const Text('링크 복사할 영상 선택',
+                    style: TextStyle(
+                        fontWeight: FontWeight.w700, fontSize: 16)),
+                const Spacer(),
+                TextButton(
+                  onPressed: () => setState(() {
+                    if (all) {
+                      _sel.clear();
+                    } else {
+                      _sel
+                        ..clear()
+                        ..addAll(widget.videos.map((v) => v.videoId));
+                    }
+                  }),
+                  child: Text(all ? '전체 해제' : '전체 선택'),
+                ),
+              ],
+            ),
+          ),
+          Flexible(
+            child: ListView.builder(
+              itemCount: widget.videos.length,
+              itemBuilder: (_, i) {
+                final v = widget.videos[i];
+                return CheckboxListTile(
+                  dense: true,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  value: _sel.contains(v.videoId),
+                  onChanged: (on) => setState(() {
+                    if (on == true) {
+                      _sel.add(v.videoId);
+                    } else {
+                      _sel.remove(v.videoId);
+                    }
+                  }),
+                  title: Text('${i + 1}. ${v.title}',
+                      maxLines: 2, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(
+                      '${v.channelTitle} (조회수 ${fmtCount(v.views)})',
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
+                );
+              },
+            ),
+          ),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+              child: SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  icon: const Icon(Icons.copy_all, size: 18),
+                  label: Text('선택한 ${_sel.length}개 링크 복사'),
+                  onPressed: _sel.isEmpty ? null : _copySelected,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 /// Popular videos of one category, ranked — opened from the category ranking.
