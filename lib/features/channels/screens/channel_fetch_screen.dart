@@ -6,6 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/supabase/supabase_service.dart';
 import '../../favorites/models/saved_video.dart';
 import '../../favorites/providers/favorites_providers.dart';
+import '../../feed/providers/video_states_providers.dart';
+import '../../feed/widgets/hide_with_undo.dart';
 
 String _fmtDur(int s) {
   final h = s ~/ 3600;
@@ -79,15 +81,25 @@ class _ChannelFetchScreenState extends ConsumerState<ChannelFetchScreen> {
   String? _error;
   bool _loading = false;
 
+  /// Results after dropping excluded (hidden) videos and applying the
+  /// 전체/일반/쇼츠 filter. Hidden is the same synced set the feed uses, so a
+  /// video excluded here never comes back in any list.
   List<_ChannelVideo> get _shown {
+    final hidden = ref.read(hiddenVideosProvider);
+    final pool = _videos.where((v) => !hidden.contains(v.videoId));
     switch (_mode) {
       case 'regular':
-        return _videos.where((v) => !v.isShort).toList();
+        return pool.where((v) => !v.isShort).toList();
       case 'shorts':
-        return _videos.where((v) => v.isShort).toList();
+        return pool.where((v) => v.isShort).toList();
       default:
-        return _videos;
+        return pool.toList();
     }
+  }
+
+  void _exclude(String videoId) {
+    setState(() => _selected.remove(videoId));
+    hideVideoWithUndo(context, ref, videoId);
   }
 
   @override
@@ -180,6 +192,7 @@ class _ChannelFetchScreenState extends ConsumerState<ChannelFetchScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(hiddenVideosProvider); // rebuild on 제외 / 실행취소
     final shown = _shown;
     final allSel = shown.isNotEmpty &&
         shown.every((v) => _selected.contains(v.videoId));
@@ -324,18 +337,33 @@ class _ChannelFetchScreenState extends ConsumerState<ChannelFetchScreen> {
                   value: sel,
                   onChanged: (_) => _toggle(v.videoId),
                   controlAffinity: ListTileControlAffinity.leading,
-                  secondary: ClipRRect(
-                    borderRadius: BorderRadius.circular(4),
-                    child: CachedNetworkImage(
-                      imageUrl: v.thumbnailUrl,
-                      width: 96,
-                      height: 54,
-                      fit: BoxFit.cover,
-                      placeholder: (_, __) =>
-                          const ColoredBox(color: Colors.black12),
-                      errorWidget: (_, __, ___) =>
-                          const ColoredBox(color: Colors.black12),
-                    ),
+                  secondary: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(4),
+                        child: CachedNetworkImage(
+                          imageUrl: v.thumbnailUrl,
+                          width: 96,
+                          height: 54,
+                          fit: BoxFit.cover,
+                          placeholder: (_, __) =>
+                              const ColoredBox(color: Colors.black12),
+                          errorWidget: (_, __, ___) =>
+                              const ColoredBox(color: Colors.black12),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '이 영상 제외',
+                        iconSize: 20,
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints(minWidth: 32, minHeight: 32),
+                        icon: const Icon(Icons.close),
+                        onPressed: () => _exclude(v.videoId),
+                      ),
+                    ],
                   ),
                   title: Text(v.title,
                       maxLines: 2, overflow: TextOverflow.ellipsis),

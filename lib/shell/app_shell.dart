@@ -3,16 +3,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../core/providers/core_providers.dart';
-import '../core/router/app_router.dart';
 import '../core/supabase/supabase_service.dart';
 import '../features/feed/providers/feed_providers.dart';
 import '../features/update/auto_updater.dart';
 import '../features/update/update_banner.dart';
 
 class AppShell extends ConsumerStatefulWidget {
-  const AppShell({super.key, required this.child});
+  const AppShell({super.key, required this.navigationShell});
 
-  final Widget child;
+  /// Hosts every tab in an IndexedStack so each tab keeps its state.
+  final StatefulNavigationShell navigationShell;
 
   @override
   ConsumerState<AppShell> createState() => _AppShellState();
@@ -22,16 +22,10 @@ class _AppShellState extends ConsumerState<AppShell>
     with WidgetsBindingObserver {
   DateTime? _lastRefresh;
 
-  static const _tabs = <String>[
-    Routes.feed,
-    Routes.favorites,
-    Routes.insights,
-    Routes.channels,
-    Routes.ranking,
-    Routes.settings,
-    // 카테고리 탭은 숨김 (분석 탭으로 대체). 복원하려면 Routes.categories를
-    // 위 목록과 아래 destinations에 다시 추가하면 됩니다.
-  ];
+  // Visible tabs = the first 6 router branches (feed, favorites, insights,
+  // channels, ranking, settings). 카테고리 탭은 숨김 (분석 탭으로 대체) — it is
+  // the 7th branch with no destination; restore it by adding a destination.
+  static const _visibleTabs = 6;
 
   @override
   void initState() {
@@ -112,29 +106,24 @@ class _AppShellState extends ConsumerState<AppShell>
     _maybeAutoTag();
   }
 
-  int _indexFor(String location) {
-    for (var i = 0; i < _tabs.length; i++) {
-      if (location.startsWith(_tabs[i])) return i;
-    }
-    return 0;
-  }
-
   @override
   Widget build(BuildContext context) {
-    final location = GoRouterState.of(context).uri.path;
-    final index = _indexFor(location);
+    final current = widget.navigationShell.currentIndex;
+    final index = current < _visibleTabs ? current : 0;
 
     return Scaffold(
       body: Column(
         children: [
           const AutoUpdater(),
           const UpdateBanner(),
-          Expanded(child: widget.child),
+          Expanded(child: widget.navigationShell),
         ],
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: index,
-        onDestinationSelected: (i) => context.go(_tabs[i]),
+        // Re-tapping the active tab returns it to its root route.
+        onDestinationSelected: (i) => widget.navigationShell
+            .goBranch(i, initialLocation: i == current),
         destinations: const [
           NavigationDestination(
             icon: Icon(Icons.dynamic_feed_outlined),

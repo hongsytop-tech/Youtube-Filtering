@@ -7,6 +7,8 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../../core/supabase/supabase_service.dart';
 import '../../favorites/models/saved_video.dart';
 import '../../favorites/providers/favorites_providers.dart';
+import '../../feed/providers/video_states_providers.dart';
+import '../../feed/widgets/hide_with_undo.dart';
 import '../data/regions.dart';
 
 String fmtCount(int n) {
@@ -85,7 +87,12 @@ class _VideoRankingTab extends ConsumerStatefulWidget {
   ConsumerState<_VideoRankingTab> createState() => _VideoRankingTabState();
 }
 
-class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
+class _VideoRankingTabState extends ConsumerState<_VideoRankingTab>
+    with AutomaticKeepAliveClientMixin {
+  // Keep results when switching to the 카테고리 순위 tab and back.
+  @override
+  bool get wantKeepAlive => true;
+
   String _region = 'KR';
   // 수집 소스. 기본은 '최대 수집(쇼츠 제외)' — 인기차트가 좁은 카테고리에서 5~15개만
   // 주기 때문에 search.list(order=viewCount)로 보강해 더 많이 모은다.
@@ -100,6 +107,10 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
   int _count = 50;
   List<Map<String, String>> _categories = [];
   List<RankVideo> _videos = [];
+  // Results per fetch condition, so going back to a category (or region /
+  // period / count) already fetched shows its results again without another
+  // API call. Lives as long as this tab does (kept alive across tabs).
+  final Map<String, List<RankVideo>> _cache = {};
   String _sort = 'views';
   bool _desc = true;
   bool _loading = false;
@@ -124,9 +135,27 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
                   'title': '${e['title']}',
                 })
             .toList();
-        if (!_categories.any((c) => c['id'] == _category)) _category = '';
+        if (!_categories.any((c) => c['id'] == _category)) {
+          _category = '';
+          _videos = _cache[_cacheKey] ?? [];
+        }
       });
     } catch (_) {/* categories are optional */}
+  }
+
+  String get _cacheKey => _source == 'max'
+      ? 'max|$_region|$_category|${_withinDays ?? 'all'}|$_count'
+      : 'popular|$_region|$_category|$_count';
+
+  /// Change a fetch condition, then show the results already fetched for the
+  /// new condition (or nothing, so stale results of another condition never
+  /// masquerade as this one).
+  void _setCondition(VoidCallback change) {
+    setState(() {
+      change();
+      _videos = _cache[_cacheKey] ?? [];
+      _error = null;
+    });
   }
 
   Future<void> _fetch() async {
@@ -134,6 +163,7 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
       setState(() => _error = '먼저 마이 탭에서 로그인/YouTube 연결을 해주세요.');
       return;
     }
+    final key = _cacheKey;
     setState(() {
       _loading = true;
       _error = null;
@@ -159,10 +189,14 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
           await SupabaseService.client.functions.invoke('ranking', body: body);
       final data = res.data as Map?;
       final list = (data?['videos'] as List?) ?? const [];
+      final fetched =
+          list.map((e) => RankVideo(Map<String, dynamic>.from(e))).toList();
+      if (fetched.isNotEmpty) _cache[key] = fetched;
+      // The user may have switched condition while this was loading — keep the
+      // result cached for later but don't show it under the wrong condition.
+      if (!mounted || key != _cacheKey) return;
       setState(() {
-        _videos = list
-            .map((e) => RankVideo(Map<String, dynamic>.from(e)))
-            .toList();
+        _videos = fetched;
         if (_videos.isEmpty) {
           _error = (data?['detail'] as String?) ?? '결과가 없습니다.';
         }
@@ -191,8 +225,9 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
       }
     }
 
-    // 받아온 인기차트를 선택한 모드(전체/일반/쇼츠)로 걸러서 보여준다.
-    var pool = _videos;
+    // 제외한 영상(피드와 같은 숨김 목록)은 빼고, 선택한 모드(전체/일반/쇼츠)로 거른다.
+    final hidden = ref.read(hiddenVideosProvider);
+    var pool = _videos.where((v) => !hidden.contains(v.videoId)).toList();
     if (_mode == 'shorts') {
       pool = pool.where((v) => v.isShort).toList();
     } else if (_mode == 'regular') {
@@ -205,6 +240,8 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context); // AutomaticKeepAliveClientMixin
+    ref.watch(hiddenVideosProvider); // rebuild on 제외 / 실행취소
     final favIds = ref.watch(favoriteIdsProvider);
     final catName = {
       for (final c in _categories) c['id'] ?? '': c['title'] ?? '',
@@ -227,14 +264,14 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
                   ButtonSegment(value: 'popular', label: Text('인기차트')),
                 ],
                 selected: {_source},
-                onSelectionChanged: (s) => setState(() {
+                onSelectionChanged: (s) => _setCondition(() {
                   _source = s.first;
                   // 최대 수집은 쇼츠를 제외하므로 길이 필터를 '전체'로 되돌린다.
                   if (_source == 'max') _mode = 'all';
                 }),
               ),
               _regionDropdown(_region, (v) {
-                setState(() => _region = v);
+                _setCondition(() => _region = v);
                 _loadCategories();
               }),
               // 길이 필터(전체/일반/쇼츠)는 쇼츠가 섞이는 인기차트 모드에서만.
@@ -254,8 +291,8 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
               // 검색 기간은 최대 수집 모드에서만 의미가 있다.
               if (_source == 'max')
                 _withinDaysDropdown(
-                    _withinDays, (v) => setState(() => _withinDays = v)),
-              _countDropdown(_count, (v) => setState(() => _count = v)),
+                    _withinDays, (v) => _setCondition(() => _withinDays = v)),
+              _countDropdown(_count, (v) => _setCondition(() => _count = v)),
               FilledButton(
                 onPressed: _loading ? null : _fetch,
                 child: _loading
@@ -332,6 +369,7 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
                 onFav: () => ref
                     .read(favoritesProvider.notifier)
                     .toggle(v.toSaved()),
+                onHide: () => hideVideoWithUndo(context, ref, v.videoId),
               );
             },
           ),
@@ -345,7 +383,7 @@ class _VideoRankingTabState extends ConsumerState<_VideoRankingTab> {
     return DropdownButton<String>(
       value: _category,
       hint: const Text('카테고리'),
-      onChanged: (v) => setState(() => _category = v ?? ''),
+      onChanged: (v) => _setCondition(() => _category = v ?? ''),
       items: [
         const DropdownMenuItem(value: '', child: Text('전체 카테고리')),
         for (final c in _categories)
@@ -361,11 +399,13 @@ class _VideoRow extends StatelessWidget {
       required this.v,
       required this.fav,
       required this.onFav,
+      this.onHide,
       this.category});
   final int rank;
   final RankVideo v;
   final bool fav;
   final VoidCallback onFav;
+  final VoidCallback? onHide;
   final String? category;
 
   @override
@@ -449,9 +489,23 @@ class _VideoRow extends StatelessWidget {
               Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  if (onHide != null)
+                    IconButton(
+                      iconSize: 20,
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 28),
+                      tooltip: '이 영상 제외',
+                      icon: const Icon(Icons.close),
+                      onPressed: onHide,
+                    ),
                   IconButton(
                     iconSize: 20,
                     visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints(minWidth: 32, minHeight: 28),
                     tooltip: '링크 복사',
                     icon: const Icon(Icons.link),
                     onPressed: () {
@@ -464,6 +518,10 @@ class _VideoRow extends StatelessWidget {
                   IconButton(
                     iconSize: 20,
                     visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints(minWidth: 32, minHeight: 28),
+                    tooltip: '즐겨찾기',
                     icon: Icon(fav ? Icons.star : Icons.star_border,
                         color: fav ? Colors.amber : null),
                     onPressed: onFav,
@@ -486,7 +544,12 @@ class _CategoryRankingTab extends ConsumerStatefulWidget {
       _CategoryRankingTabState();
 }
 
-class _CategoryRankingTabState extends ConsumerState<_CategoryRankingTab> {
+class _CategoryRankingTabState extends ConsumerState<_CategoryRankingTab>
+    with AutomaticKeepAliveClientMixin {
+  // Keep the 집계 result when switching to the 영상 순위 tab and back.
+  @override
+  bool get wantKeepAlive => true;
+
   String _region = 'KR';
   int _perCat = 15;
   List<Map<String, dynamic>> _rankings = [];
@@ -525,6 +588,7 @@ class _CategoryRankingTabState extends ConsumerState<_CategoryRankingTab> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context); // AutomaticKeepAliveClientMixin
     return Column(
       children: [
         Padding(
@@ -822,13 +886,15 @@ class _CategoryVideosSheetState extends ConsumerState<_CategoryVideosSheet> {
   String? _error;
 
   List<RankVideo> get _shown {
+    final hidden = ref.read(hiddenVideosProvider);
+    final pool = _videos.where((v) => !hidden.contains(v.videoId));
     switch (_filter) {
       case 'shorts':
-        return _videos.where((v) => v.isShort).toList();
+        return pool.where((v) => v.isShort).toList();
       case 'regular':
-        return _videos.where((v) => !v.isShort).toList();
+        return pool.where((v) => !v.isShort).toList();
       default:
-        return _videos;
+        return pool.toList();
     }
   }
 
@@ -862,6 +928,7 @@ class _CategoryVideosSheetState extends ConsumerState<_CategoryVideosSheet> {
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(hiddenVideosProvider); // rebuild on 제외 / 실행취소
     final favIds = ref.watch(favoriteIdsProvider);
     final maxH = MediaQuery.of(context).size.height * 0.85;
     return ConstrainedBox(
@@ -917,6 +984,7 @@ class _CategoryVideosSheetState extends ConsumerState<_CategoryVideosSheet> {
                   fav: favIds.contains(v.videoId),
                   onFav: () =>
                       ref.read(favoritesProvider.notifier).toggle(v.toSaved()),
+                  onHide: () => hideVideoWithUndo(context, ref, v.videoId),
                 );
               },
             ),

@@ -47,37 +47,56 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: Routes.login,
         builder: (_, __) => const LoginScreen(),
       ),
-      ShellRoute(
-        builder: (context, state, child) => AppShell(child: child),
-        routes: [
-          GoRoute(
-            path: Routes.feed,
-            builder: (_, __) => const FeedScreen(),
-          ),
-          GoRoute(
-            path: Routes.categories,
-            builder: (_, __) => const CategoriesScreen(),
-          ),
-          GoRoute(
-            path: Routes.favorites,
-            builder: (_, __) => const FavoritesScreen(),
-          ),
-          GoRoute(
-            path: Routes.insights,
-            builder: (_, __) => const InsightsScreen(),
-          ),
-          GoRoute(
-            path: Routes.channels,
-            builder: (_, __) => const ChannelFetchScreen(),
-          ),
-          GoRoute(
-            path: Routes.ranking,
-            builder: (_, __) => const RankingScreen(),
-          ),
-          GoRoute(
-            path: Routes.settings,
-            builder: (_, __) => const SettingsScreen(),
-          ),
+      // StatefulShellRoute keeps each tab's widget tree alive in an
+      // IndexedStack, so search results / ranking results / scroll positions
+      // survive switching tabs. Branch order must match AppShell's tabs; the
+      // hidden 카테고리 tab is the last branch with no nav destination.
+      StatefulShellRoute.indexedStack(
+        builder: (context, state, navigationShell) =>
+            AppShell(navigationShell: navigationShell),
+        branches: [
+          StatefulShellBranch(routes: [
+            GoRoute(
+              path: Routes.feed,
+              builder: (_, __) => const FeedScreen(),
+            ),
+          ]),
+          StatefulShellBranch(routes: [
+            GoRoute(
+              path: Routes.favorites,
+              builder: (_, __) => const FavoritesScreen(),
+            ),
+          ]),
+          StatefulShellBranch(routes: [
+            GoRoute(
+              path: Routes.insights,
+              builder: (_, __) => const InsightsScreen(),
+            ),
+          ]),
+          StatefulShellBranch(routes: [
+            GoRoute(
+              path: Routes.channels,
+              builder: (_, __) => const ChannelFetchScreen(),
+            ),
+          ]),
+          StatefulShellBranch(routes: [
+            GoRoute(
+              path: Routes.ranking,
+              builder: (_, __) => const RankingScreen(),
+            ),
+          ]),
+          StatefulShellBranch(routes: [
+            GoRoute(
+              path: Routes.settings,
+              builder: (_, __) => const SettingsScreen(),
+            ),
+          ]),
+          StatefulShellBranch(routes: [
+            GoRoute(
+              path: Routes.categories,
+              builder: (_, __) => const CategoriesScreen(),
+            ),
+          ]),
         ],
       ),
     ],
