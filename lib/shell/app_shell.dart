@@ -22,10 +22,11 @@ class _AppShellState extends ConsumerState<AppShell>
     with WidgetsBindingObserver {
   DateTime? _lastRefresh;
 
-  // Visible tabs = the first 6 router branches (feed, favorites, insights,
-  // channels, ranking, settings). 카테고리 탭은 숨김 (분석 탭으로 대체) — it is
-  // the 7th branch with no destination; restore it by adding a destination.
-  static const _visibleTabs = 6;
+  // Visible tabs = the first 7 router branches (feed, trending, favorites,
+  // insights, channels, ranking, settings). 카테고리 탭은 숨김 (분석 탭으로
+  // 대체) — it is the last branch with no destination; restore it by adding
+  // a destination.
+  static const _visibleTabs = 7;
 
   @override
   void initState() {
@@ -129,6 +130,11 @@ class _AppShellState extends ConsumerState<AppShell>
             icon: Icon(Icons.dynamic_feed_outlined),
             selectedIcon: Icon(Icons.dynamic_feed),
             label: '피드',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.local_fire_department_outlined),
+            selectedIcon: Icon(Icons.local_fire_department),
+            label: '인기',
           ),
           NavigationDestination(
             icon: Icon(Icons.star_border),

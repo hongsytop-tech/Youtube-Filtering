@@ -20,9 +20,14 @@ class VideoCard extends ConsumerWidget {
     this.showFavorite = true,
     this.pinned,
     this.onTogglePin,
+    this.meta,
   });
 
   final FeedVideo video;
+
+  /// Optional extra info shown after the upload time (e.g. view count in the
+  /// 인기 feed).
+  final String? meta;
   final VoidCallback? onHide;
   final bool showFavorite;
 
@@ -120,6 +125,11 @@ class VideoCard extends ConsumerWidget {
                           _relative(video.publishedAt),
                           style: Theme.of(context).textTheme.labelSmall,
                         ),
+                        if (meta != null)
+                          Text(
+                            meta!,
+                            style: Theme.of(context).textTheme.labelSmall,
+                          ),
                       ],
                     ),
                   ],

@@ -9,12 +9,14 @@ import '../../features/feed/screens/feed_screen.dart';
 import '../../features/insights/screens/insights_screen.dart';
 import '../../features/ranking/screens/ranking_screen.dart';
 import '../../features/settings/screens/settings_screen.dart';
+import '../../features/trending/screens/trending_screen.dart';
 import '../../shell/app_shell.dart';
 import '../supabase/supabase_service.dart';
 import 'auth_refresh_notifier.dart';
 
 class Routes {
   static const feed = '/feed';
+  static const trending = '/trending';
   static const categories = '/categories';
   static const favorites = '/favorites';
   static const insights = '/insights';
@@ -59,6 +61,12 @@ final routerProvider = Provider<GoRouter>((ref) {
             GoRoute(
               path: Routes.feed,
               builder: (_, __) => const FeedScreen(),
+            ),
+          ]),
+          StatefulShellBranch(routes: [
+            GoRoute(
+              path: Routes.trending,
+              builder: (_, __) => const TrendingScreen(),
             ),
           ]),
           StatefulShellBranch(routes: [

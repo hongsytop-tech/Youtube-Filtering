@@ -535,6 +535,43 @@ Deno.serve(async (req) => {
       return json({ videos: shorts });
     }
 
+    // 인기 피드: every assignable category's mostPopular chart in one call,
+    // deduped, each video tagged with its category. Cheap (~1 unit per
+    // category per 50 videos), so the app can rebuild the feed on demand.
+    if (mode === "categoryFeed") {
+      const perCat = Math.max(1, Math.min(Number(body.perCategory) || 50, 200));
+      const catData = await call(
+        `videoCategories?part=snippet&regionCode=${region}&hl=${hl}`,
+      );
+      const cats = (catData.items ?? [])
+        .filter((i: any) => i.snippet?.assignable)
+        .map((i: any) => ({ id: String(i.id), name: i.snippet?.title ?? "" }));
+      const byId = new Map<string, any>();
+      const categories: any[] = [];
+      for (const c of cats) {
+        let vids: any[] = [];
+        try {
+          vids = await popular(call, region, c.id, perCat, hl);
+        } catch (e) {
+          if (e instanceof AllKeysExhausted) throw e;
+          continue; // videoChartNotFound: this category has no chart here
+        }
+        if (vids.length === 0) continue;
+        categories.push({ id: c.id, name: c.name, count: vids.length });
+        vids.forEach((v, i) => {
+          if (byId.has(v.videoId)) return;
+          // Chart position within its category (1 = top).
+          byId.set(v.videoId, { ...v, chartRank: i + 1, chartCategoryId: c.id });
+        });
+      }
+      return json({
+        region,
+        fetchedAt: new Date().toISOString(),
+        categories,
+        videos: [...byId.values()],
+      });
+    }
+
     if (mode === "categoryRankings") {
       const perCat = Math.max(1, Math.min(Number(body.perCategory) || 15, 50));
       const catData = await call(
