@@ -1,9 +1,11 @@
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' show FunctionException;
 
 import '../../../core/providers/core_providers.dart';
 import '../../../core/storage/local_storage.dart';
 import '../../../core/supabase/supabase_service.dart';
+import '../../../core/utils/youtube_categories.dart';
 import '../../favorites/providers/favorites_providers.dart';
 import '../../feed/models/feed_video.dart';
 import '../../feed/providers/video_states_providers.dart';
@@ -42,8 +44,19 @@ class TrendingCategory {
   final String name;
 
   Map<String, dynamic> toJson() => {'id': id, 'name': name};
-  static TrendingCategory fromJson(dynamic e) =>
-      TrendingCategory('${e['id']}', '${e['name']}');
+
+  /// The `categories` mode sends the name as `title`, `categoryFeed` as
+  /// `name`. Feeds saved before this fix stored the literal "null", so fall
+  /// back to the built-in Korean label when the name is missing.
+  static TrendingCategory fromJson(dynamic e) {
+    final id = '${e['id']}';
+    final raw = e['name'] ?? e['title'];
+    final name = raw == null ? '' : '$raw'.trim();
+    return TrendingCategory(
+      id,
+      name.isEmpty || name == 'null' ? YoutubeCategories.label(id) : name,
+    );
+  }
 }
 
 /// How a collection is made. Saved with the feed so 이어서 수집 resumes with
@@ -100,6 +113,7 @@ class TrendingFeed {
     this.deadKeys = const [],
     this.notice,
     this.error,
+    this.runAdded = 0,
   });
 
   final List<TrendingVideo> videos;
@@ -126,6 +140,9 @@ class TrendingFeed {
   final String? notice;
   final String? error;
 
+  /// New videos added by the current / last collection run.
+  final int runAdded;
+
   String get region => settings.region;
 
   static const _keep = Object();
@@ -145,6 +162,7 @@ class TrendingFeed {
     List<int>? deadKeys,
     Object? notice = _keep,
     Object? error = _keep,
+    int? runAdded,
   }) =>
       TrendingFeed(
         videos: videos ?? this.videos,
@@ -163,6 +181,7 @@ class TrendingFeed {
         deadKeys: deadKeys ?? this.deadKeys,
         notice: identical(notice, _keep) ? this.notice : notice as String?,
         error: identical(error, _keep) ? this.error : error as String?,
+        runAdded: runAdded ?? this.runAdded,
       );
 
   Map<String, dynamic> toJson() => {
@@ -196,26 +215,80 @@ class TrendingFeed {
   }
 }
 
+/// Merge freshly collected videos into [existing]. Videos already there get
+/// fresh stats (views, rank) but keep their place; videos in [hidden] (the
+/// user removed them) are dropped from both, so they never come back.
+/// Returns the merged list and how many videos were new.
+@visibleForTesting
+({List<TrendingVideo> videos, int added}) mergeTrendingVideos(
+  List<TrendingVideo> existing,
+  List<Map<String, dynamic>> got,
+  Set<String> hidden,
+) {
+  final byId = <String, TrendingVideo>{
+    for (final v in existing)
+      if (!hidden.contains(v.videoId)) v.videoId: v,
+  };
+  var added = 0;
+  for (final raw in got) {
+    final id = '${raw['videoId'] ?? ''}';
+    if (id.isEmpty || hidden.contains(id)) continue;
+    if (!byId.containsKey(id)) added++;
+    byId[id] = TrendingVideo(raw); // overwrite keeps the original position
+  }
+  return (videos: byId.values.toList(), added: added);
+}
+
 final trendingFeedProvider =
     StateNotifierProvider<TrendingFeedNotifier, TrendingFeed>(
-  (ref) => TrendingFeedNotifier(ref.watch(localStorageProvider)),
+  (ref) => TrendingFeedNotifier(
+    ref.watch(localStorageProvider),
+    () => ref.read(hiddenVideosProvider),
+  ),
 );
 
+/// Collections ACCUMULATE: a new run merges into the feed instead of
+/// replacing it, so videos only leave when the user removes them (✕). Removed
+/// videos are skipped on every later merge (and pruned from storage then, not
+/// at removal time, so 실행취소 still works).
 class TrendingFeedNotifier extends StateNotifier<TrendingFeed> {
-  TrendingFeedNotifier(this._store) : super(const TrendingFeed()) {
+  TrendingFeedNotifier(this._store, this._hiddenIds)
+      : super(const TrendingFeed()) {
     final saved = _store.getJson(_kStoreKey);
     if (saved != null) state = TrendingFeed.fromJson(saved);
   }
 
   final LocalStorage _store;
+  final Set<String> Function() _hiddenIds;
   bool _stop = false;
 
-  Future<void> _save() => _store.setJson(_kStoreKey, state.toJson());
+  Future<void> _save() async {
+    try {
+      await _store.setJson(_kStoreKey, state.toJson());
+    } catch (_) {
+      // Browser storage full: keep the in-memory feed, tell the user.
+      state = state.copyWith(
+          notice: '기기 저장 공간이 부족해 인기 피드를 저장하지 못했습니다. '
+              '필요 없는 영상을 지워 주세요.');
+    }
+  }
+
+  ({List<TrendingVideo> videos, int added}) _merge(
+          List<Map<String, dynamic>> got) =>
+      mergeTrendingVideos(state.videos, got, _hiddenIds());
+
+  List<TrendingCategory> _unionCategories(Iterable<TrendingCategory> more) {
+    final out = [...state.categories];
+    for (final c in more) {
+      if (!out.any((x) => x.id == c.id)) out.add(c);
+    }
+    return out;
+  }
 
   /// Ask the running collection to stop after the current category.
   void stop() => _stop = true;
 
-  /// Start a fresh collection, replacing the current feed.
+  /// Run a collection with [settings]; results are added to the feed.
   Future<void> collect(TrendingSettings settings) async {
     if (state.loading) return;
     if (!SupabaseService.isSignedIn) {
@@ -229,6 +302,7 @@ class TrendingFeedNotifier extends StateNotifier<TrendingFeed> {
       notice: null,
       unitsUsed: 0,
       deadKeys: const [],
+      runAdded: 0,
       progressDone: 0,
       progressTotal: 0,
       progressLabel: '카테고리 목록 확인 중…',
@@ -247,11 +321,11 @@ class TrendingFeedNotifier extends StateNotifier<TrendingFeed> {
             loading: false, progressLabel: null, error: '카테고리를 가져오지 못했습니다.');
         return;
       }
-      state = TrendingFeed(
+      // Keep the collected videos; this run adds to them.
+      state = state.copyWith(
         settings: settings,
         fetchedAt: DateTime.now(),
         pending: cats,
-        loading: true,
         progressTotal: cats.length,
       );
       await _save();
@@ -323,18 +397,15 @@ class TrendingFeedNotifier extends StateNotifier<TrendingFeed> {
         final got = ((data['videos'] as List?) ?? const [])
             .map((e) => Map<String, dynamic>.from(e as Map))
             .toList();
-        final have = {for (final v in state.videos) v.videoId};
-        final added = <TrendingVideo>[];
         for (var i = 0; i < got.length; i++) {
-          final raw = got[i]..['chartRank'] = i + 1;
-          if (have.add('${raw['videoId']}')) added.add(TrendingVideo(raw));
+          got[i]['chartRank'] = i + 1;
         }
-        final cats = [...state.categories];
-        if (got.isNotEmpty && !cats.any((x) => x.id == c.id)) cats.add(c);
+        final merged = _merge(got);
         exhausted = data['exhausted'] == true;
         state = state.copyWith(
-          videos: [...state.videos, ...added],
-          categories: cats,
+          videos: merged.videos,
+          runAdded: state.runAdded + merged.added,
+          categories: got.isEmpty ? state.categories : _unionCategories([c]),
           // A category cut short by the quota stays pending to be refilled.
           pending: exhausted ? state.pending : rest,
           unitsUsed: state.unitsUsed + units,
@@ -394,11 +465,15 @@ class TrendingFeedNotifier extends StateNotifier<TrendingFeed> {
             loading: false, progressLabel: null, error: '가져온 영상이 없습니다.');
         return;
       }
-      state = TrendingFeed(
-        videos: next.videos,
-        categories: next.categories,
+      final merged = _merge([for (final v in next.videos) v.raw]);
+      state = state.copyWith(
+        videos: merged.videos,
+        runAdded: merged.added,
+        categories: _unionCategories(next.categories),
         settings: settings,
         fetchedAt: next.fetchedAt ?? DateTime.now(),
+        loading: false,
+        progressLabel: null,
       );
       await _save();
     } catch (e) {
@@ -421,6 +496,16 @@ class TrendingFeedNotifier extends StateNotifier<TrendingFeed> {
 }
 
 // --- view filters ------------------------------------------------------------
+
+/// Videos kept in the feed, not counting ones the user removed.
+final trendingStoredCountProvider = Provider<int>((ref) {
+  final hidden = ref.watch(hiddenVideosProvider);
+  return ref
+      .watch(trendingFeedProvider)
+      .videos
+      .where((v) => !hidden.contains(v.videoId))
+      .length;
+});
 
 /// Selected category id; null = 전체.
 final trendingCategoryProvider = StateProvider<String?>((_) => null);

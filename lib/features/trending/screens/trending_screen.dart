@@ -55,8 +55,8 @@ class TrendingScreen extends ConsumerWidget {
     final s = ref.read(trendingFeedProvider);
     if (s.error == null && s.notice == null) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('카테고리 ${s.categories.length}개에서 '
-            '영상 ${s.videos.length}개를 모았습니다.'),
+        content: Text('새 영상 ${s.runAdded}개를 추가했습니다 '
+            '(총 ${ref.read(trendingStoredCountProvider)}개).'),
       ));
     }
   }
@@ -245,12 +245,13 @@ class _NoticeBanner extends StatelessWidget {
   }
 }
 
-class _StatusLine extends StatelessWidget {
+class _StatusLine extends ConsumerWidget {
   const _StatusLine({required this.feed});
   final TrendingFeed feed;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final kept = ref.watch(trendingStoredCountProvider);
     final s = feed.settings;
     final regionName = kRankingRegions[s.region] ?? s.region;
     final how = s.boost
@@ -264,7 +265,7 @@ class _StatusLine extends StatelessWidget {
         alignment: Alignment.centerLeft,
         child: Text(
           '$regionName · $how · 카테고리 ${feed.categories.length}개 · '
-          '영상 ${feed.videos.length}개$when',
+          '영상 $kept개$when',
           style: Theme.of(context).textTheme.labelSmall,
         ),
       ),
@@ -412,7 +413,10 @@ class _CollectSheetState extends State<_CollectSheet> {
             if (widget.replacing)
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
-                child: Text('지금 인기 피드는 새로 모은 영상으로 바뀝니다.', style: small),
+                child: Text(
+                    '새로 모은 영상은 지금 인기 피드에 추가됩니다. 기존 영상은 직접 지우기 '
+                    '전까지 남고, 지운 영상은 다시 나오지 않습니다.',
+                    style: small),
               ),
             SizedBox(
               width: double.infinity,
