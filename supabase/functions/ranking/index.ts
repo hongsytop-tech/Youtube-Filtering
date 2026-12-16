@@ -1,8 +1,8 @@
 // Region/category popularity rankings via the YouTube Data API (public data).
 // Uses a pool of Data API keys (YT_DATA_API_KEYS, comma/newline separated) with
 // automatic rotation on quota exhaustion — falling back to the user's OAuth
-// token when no keys are configured. Modes: categories / popular / shorts /
-// categoryRankings. verify_jwt = false; user resolved from the Authorization header.
+// token when no keys are configured. Modes: categories / popular / popularMax /
+// shorts / categoryRankings / categoryFeed. verify_jwt = false; user resolved from the Authorization header.
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
@@ -162,9 +162,20 @@ class AllKeysExhausted extends Error {}
 /// errors; in OAuth mode it uses the bearer token.
 type Caller = (path: string) => Promise<any>;
 
-function keyPoolCaller(keys: string[]): Caller {
+/// Rough YouTube quota spent by one request (search = 100, others = 1).
+type Meter = { units: number };
+const unitCost = (path: string) => (path.startsWith("search") ? 100 : 1);
+
+/// [dead] = indexes of keys already known to be out of quota. The app passes
+/// back the set it learned on earlier calls (skipKeys) so a long, multi-call
+/// collection goes straight to the next live key instead of re-probing
+/// exhausted ones; this request's discoveries are returned in keyState.
+function keyPoolCaller(
+  keys: string[],
+  dead: Set<number>,
+  meter: Meter,
+): Caller {
   let cursor = 0;
-  const dead = new Set<number>();
   const active = (): number | null => {
     for (let n = 0; n < keys.length; n++) {
       const idx = (cursor + n) % keys.length;
@@ -181,7 +192,10 @@ function keyPoolCaller(keys: string[]): Caller {
       if (idx === null) throw new AllKeysExhausted("all_keys_exhausted");
       const sep = path.includes("?") ? "&" : "?";
       const res = await fetch(`${YT}/${path}${sep}key=${keys[idx]}`);
-      if (res.ok) return await res.json();
+      if (res.ok) {
+        meter.units += unitCost(path);
+        return await res.json();
+      }
       const txt = await res.text();
       if (res.status === 403 && QUOTA_REASONS.some((r) => txt.includes(r))) {
         dead.add(idx);
@@ -193,13 +207,21 @@ function keyPoolCaller(keys: string[]): Caller {
   };
 }
 
-function oauthCaller(token: string): Caller {
+function oauthCaller(token: string, meter: Meter): Caller {
   return async (path: string) => {
     const res = await fetch(`${YT}/${path}`, {
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (res.ok) return await res.json();
-    throw new Error(`yt ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    if (res.ok) {
+      meter.units += unitCost(path);
+      return await res.json();
+    }
+    const txt = await res.text();
+    // Same signal as an exhausted key pool, so callers can stop gracefully.
+    if (res.status === 403 && QUOTA_REASONS.some((r) => txt.includes(r))) {
+      throw new AllKeysExhausted("oauth_quota_exhausted");
+    }
+    throw new Error(`yt ${res.status}: ${txt.slice(0, 200)}`);
   };
 }
 
@@ -309,9 +331,16 @@ Deno.serve(async (req) => {
   }
 
   // Build the API caller: prefer the key pool, else fall back to OAuth.
+  const meter: Meter = { units: 0 };
+  const deadKeys = new Set<number>(
+    (Array.isArray(body.skipKeys) ? body.skipKeys : [])
+      .map((n: unknown) => Number(n))
+      .filter((n: number) => Number.isInteger(n) && n >= 0 && n < API_KEYS.length),
+  );
+  const keyState = () => ({ total: API_KEYS.length, dead: [...deadKeys] });
   let call: Caller;
   if (API_KEYS.length > 0) {
-    call = keyPoolCaller(API_KEYS);
+    call = keyPoolCaller(API_KEYS, deadKeys, meter);
   } else {
     const tokRes = await db(
       `google_tokens?user_id=eq.${userId}&select=refresh_token`,
@@ -326,7 +355,7 @@ Deno.serve(async (req) => {
     }
     const token = await accessToken(refresh);
     if (!token) return json({ error: "token_refresh_failed" }, 400);
-    call = oauthCaller(token);
+    call = oauthCaller(token, meter);
   }
 
   const mode = String(body.mode ?? "popular");
@@ -386,6 +415,9 @@ Deno.serve(async (req) => {
       };
       let fromChart = 0;
       let fromSearch = 0;
+      // Every key (or the OAuth quota) ran out mid-way: stop and return what
+      // was collected so far rather than failing the whole request.
+      let exhausted = false;
 
       // 1) mostPopular (curated). Narrow categories may 404 → ignore & fill.
       try {
@@ -394,11 +426,14 @@ Deno.serve(async (req) => {
         }
         fromChart = byId.size;
       } catch (e) {
-        if (e instanceof AllKeysExhausted) throw e;
+        if (e instanceof AllKeysExhausted) exhausted = true;
         // videoChartNotFound / notFound is normal for narrow categories →
         // rely on search backfill only. Anything else is worth reporting.
         const t = String(e);
-        if (!t.includes("videoChartNotFound") && !t.includes("notFound")) {
+        if (
+          !exhausted && !t.includes("videoChartNotFound") &&
+          !t.includes("notFound")
+        ) {
           notes.push(`인기차트 실패: ${describe(e)}`);
         }
       }
@@ -411,6 +446,7 @@ Deno.serve(async (req) => {
           !(v.durationSeconds > 0 && v.durationSeconds < 240)
         ).length;
       for (const dur of ["medium", "long"]) {
+        if (exhausted) break;
         const have = usable();
         if (have >= want) break;
         try {
@@ -441,7 +477,10 @@ Deno.serve(async (req) => {
             }
           }
         } catch (e) {
-          if (e instanceof AllKeysExhausted) throw e;
+          if (e instanceof AllKeysExhausted) {
+            exhausted = true;
+            break;
+          }
           notes.push(`조회수 검색 보강(${dur}) 실패: ${describe(e)}`);
         }
       }
@@ -460,7 +499,17 @@ Deno.serve(async (req) => {
       const resp: Record<string, unknown> = {
         videos,
         stats: { fromChart, fromSearch, droppedForeign, returned: videos.length },
+        exhausted,
+        unitsUsed: meter.units,
+        keyState: keyState(),
       };
+      if (exhausted) {
+        notes.unshift(
+          API_KEYS.length > 0
+            ? `API 키 ${API_KEYS.length}개의 할당량을 모두 소진해 여기까지만 수집했습니다.`
+            : "YouTube API 할당량을 소진해 여기까지만 수집했습니다.",
+        );
+      }
       if (notes.length > 0) {
         resp.warning = notes.join(" / ");
       } else if (videos.length < want) {
@@ -621,7 +670,9 @@ Deno.serve(async (req) => {
     if (e instanceof AllKeysExhausted) {
       return json({
         error: "quota_exhausted",
-        detail: "모든 API 키의 quota가 소진되었습니다. 내일 초기화되거나 키를 추가하세요.",
+        detail: "API 할당량이 모두 소진되었습니다. 내일(태평양 시간 자정) 초기화되거나 " +
+          "YT_DATA_API_KEYS에 키를 추가하세요.",
+        keyState: keyState(),
       }, 429);
     }
     return json({ error: "ranking_failed", detail: String(e) }, 500);

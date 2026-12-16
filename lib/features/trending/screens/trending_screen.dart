@@ -12,6 +12,16 @@ String _fmtViews(int n) {
   return '$n';
 }
 
+String _fmtUnits(int n) {
+  final s = n.toString();
+  final b = StringBuffer();
+  for (var i = 0; i < s.length; i++) {
+    if (i > 0 && (s.length - i) % 3 == 0) b.write(',');
+    b.write(s[i]);
+  }
+  return b.toString();
+}
+
 String _ago(DateTime t) {
   final d = DateTime.now().difference(t);
   if (d.inMinutes < 1) return '방금';
@@ -23,26 +33,27 @@ String _ago(DateTime t) {
 /// 인기 피드 — every category's popular videos gathered into one feed,
 /// separate from the subscription feed. Cards are the feed's own VideoCard,
 /// so ★ 즐겨찾기 / 🔗 링크 복사 / ✕ 제거(실행취소) work the same way.
-class TrendingScreen extends ConsumerStatefulWidget {
+class TrendingScreen extends ConsumerWidget {
   const TrendingScreen({super.key});
 
-  @override
-  ConsumerState<TrendingScreen> createState() => _TrendingScreenState();
-}
-
-class _TrendingScreenState extends ConsumerState<TrendingScreen> {
-  late String _region = ref.read(trendingFeedProvider).region;
-  int _perCategory = 50;
-
-  Future<void> _collect() async {
+  Future<void> _openCollect(BuildContext context, WidgetRef ref) async {
+    final feed = ref.read(trendingFeedProvider);
+    final settings = await showModalBottomSheet<TrendingSettings>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => _CollectSheet(
+        initial: feed.settings,
+        replacing: feed.videos.isNotEmpty,
+      ),
+    );
+    if (settings == null) return;
     // A new collection may not contain the selected category any more.
     ref.read(trendingCategoryProvider.notifier).state = null;
-    await ref
-        .read(trendingFeedProvider.notifier)
-        .collect(region: _region, perCategory: _perCategory);
-    if (!mounted) return;
+    await ref.read(trendingFeedProvider.notifier).collect(settings);
+    if (!context.mounted) return;
     final s = ref.read(trendingFeedProvider);
-    if (s.error == null) {
+    if (s.error == null && s.notice == null) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text('카테고리 ${s.categories.length}개에서 '
             '영상 ${s.videos.length}개를 모았습니다.'),
@@ -51,101 +62,87 @@ class _TrendingScreenState extends ConsumerState<TrendingScreen> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final feed = ref.watch(trendingFeedProvider);
     final visible = ref.watch(trendingVisibleProvider);
+    final notifier = ref.read(trendingFeedProvider.notifier);
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('인기 피드'),
         actions: [
-          IconButton(
-            tooltip: '카테고리별 인기 영상 수집',
-            onPressed: feed.loading ? null : _collect,
-            icon: feed.loading
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.download_for_offline),
-          ),
+          if (feed.loading)
+            TextButton.icon(
+              onPressed: notifier.stop,
+              icon: const Icon(Icons.stop_circle_outlined),
+              label: const Text('중지'),
+            )
+          else
+            IconButton(
+              tooltip: '카테고리별 인기 영상 수집',
+              onPressed: () => _openCollect(context, ref),
+              icon: const Icon(Icons.download_for_offline),
+            ),
         ],
       ),
       body: Column(
         children: [
-          _controls(feed),
+          if (feed.videos.isNotEmpty) const _ViewControls(),
+          if (feed.loading) _ProgressPanel(feed: feed),
           if (feed.error != null)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
               child: Text(feed.error!,
                   style: TextStyle(color: Theme.of(context).colorScheme.error)),
             ),
+          if (!feed.loading && (feed.notice != null || feed.pending.isNotEmpty))
+            _NoticeBanner(feed: feed, onResume: notifier.resume),
           if (feed.videos.isNotEmpty) ...[
-            _statusLine(feed),
+            _StatusLine(feed: feed),
             const _CategoryChips(),
           ],
           Expanded(
             child: feed.videos.isEmpty
-                ? _empty(feed)
-                : RefreshIndicator(
-                    onRefresh: _collect,
-                    child: visible.isEmpty
-                        ? ListView(children: const [
-                            Padding(
-                              padding: EdgeInsets.all(32),
-                              child: Center(
-                                  child: Text('이 조건에 맞는 영상이 없습니다.')),
-                            ),
-                          ])
-                        : ListView.builder(
-                            padding: const EdgeInsets.only(bottom: 16),
-                            itemCount: visible.length,
-                            itemBuilder: (_, i) {
-                              final v = visible[i];
-                              return VideoCard(
-                                key: ValueKey(v.videoId),
-                                video: v.video,
-                                meta: '👁 ${_fmtViews(v.views)}',
-                                onHide: () =>
-                                    hideVideoWithUndo(context, ref, v.videoId),
-                              );
-                            },
-                          ),
-                  ),
+                ? (feed.loading
+                    ? const SizedBox.shrink()
+                    : _Empty(onCollect: () => _openCollect(context, ref)))
+                : visible.isEmpty
+                    ? const Center(child: Text('이 조건에 맞는 영상이 없습니다.'))
+                    : ListView.builder(
+                        padding: const EdgeInsets.only(bottom: 16),
+                        itemCount: visible.length,
+                        itemBuilder: (_, i) {
+                          final v = visible[i];
+                          return VideoCard(
+                            key: ValueKey(v.videoId),
+                            video: v.video,
+                            meta: '👁 ${_fmtViews(v.views)}',
+                            onHide: () =>
+                                hideVideoWithUndo(context, ref, v.videoId),
+                          );
+                        },
+                      ),
           ),
         ],
       ),
     );
   }
+}
 
-  Widget _controls(TrendingFeed feed) {
+/// 전체/일반/쇼츠 + sort — how the collected feed is viewed.
+class _ViewControls extends ConsumerWidget {
+  const _ViewControls();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
     final length = ref.watch(trendingLengthProvider);
     final sort = ref.watch(trendingSortProvider);
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
       child: Wrap(
         spacing: 8,
-        runSpacing: 0,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          DropdownButton<String>(
-            value: _region,
-            onChanged: (v) => setState(() => _region = v ?? _region),
-            items: [
-              for (final e in kRankingRegions.entries)
-                DropdownMenuItem(value: e.key, child: Text(e.value)),
-            ],
-          ),
-          DropdownButton<int>(
-            value: _perCategory,
-            onChanged: (v) => setState(() => _perCategory = v ?? 50),
-            items: const [
-              DropdownMenuItem(value: 25, child: Text('카테고리당 25')),
-              DropdownMenuItem(value: 50, child: Text('카테고리당 50')),
-              DropdownMenuItem(value: 100, child: Text('카테고리당 100')),
-            ],
-          ),
           SegmentedButton<String>(
             showSelectedIcon: false,
             style: const ButtonStyle(visualDensity: VisualDensity.compact),
@@ -165,34 +162,122 @@ class _TrendingScreenState extends ConsumerState<TrendingScreen> {
             items: const [
               DropdownMenuItem(value: 'views', child: Text('조회수순')),
               DropdownMenuItem(value: 'recent', child: Text('최신순')),
-              DropdownMenuItem(value: 'chart', child: Text('차트 순위순')),
+              DropdownMenuItem(value: 'chart', child: Text('카테고리 내 순위순')),
             ],
           ),
         ],
       ),
     );
   }
+}
 
-  Widget _statusLine(TrendingFeed feed) {
-    final regionName = kRankingRegions[feed.region] ?? feed.region;
-    final when = feed.fetchedAt == null ? '' : ' · ${_ago(feed.fetchedAt!)} 수집';
-    final stale = _region != feed.region
-        ? ' (지역을 바꿨어요 — 수집 버튼을 눌러 새로 모으세요)'
+class _ProgressPanel extends StatelessWidget {
+  const _ProgressPanel({required this.feed});
+  final TrendingFeed feed;
+
+  @override
+  Widget build(BuildContext context) {
+    final total = feed.progressTotal;
+    final label = feed.progressLabel ?? '';
+    final keys = feed.keysTotal > 0
+        ? ' · API 키 ${feed.keysTotal}개 중 ${feed.deadKeys.length}개 소진'
         : '';
+    final units =
+        feed.unitsUsed > 0 ? ' · 약 ${_fmtUnits(feed.unitsUsed)} units 사용' : '';
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          LinearProgressIndicator(
+            value: total > 0 ? feed.progressDone / total : null,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            total > 0
+                ? '$label 수집 중 (${feed.progressDone}/$total)$units$keys'
+                : label,
+            style: Theme.of(context).textTheme.labelSmall,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _NoticeBanner extends StatelessWidget {
+  const _NoticeBanner({required this.feed, required this.onResume});
+  final TrendingFeed feed;
+  final VoidCallback onResume;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final text =
+        feed.notice ?? '아직 수집하지 않은 카테고리가 ${feed.pending.length}개 있습니다.';
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+      padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+      decoration: BoxDecoration(
+        color: cs.tertiaryContainer,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.info_outline, size: 16, color: cs.onTertiaryContainer),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(text,
+                style: Theme.of(context)
+                    .textTheme
+                    .bodySmall
+                    ?.copyWith(color: cs.onTertiaryContainer)),
+          ),
+          if (feed.pending.isNotEmpty)
+            TextButton(
+              onPressed: onResume,
+              child: Text('이어서 수집 (${feed.pending.length})'),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _StatusLine extends StatelessWidget {
+  const _StatusLine({required this.feed});
+  final TrendingFeed feed;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = feed.settings;
+    final regionName = kRankingRegions[s.region] ?? s.region;
+    final how = s.boost
+        ? '조회수 보강(${s.withinDays == null ? '전체 기간' : '최근 ${s.withinDays}일'}'
+            '${s.localOnly ? '·국내' : ''})'
+        : '차트만';
+    final when = feed.fetchedAt == null ? '' : ' · ${_ago(feed.fetchedAt!)} 수집';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 2, 16, 2),
       child: Align(
         alignment: Alignment.centerLeft,
         child: Text(
-          '$regionName · 카테고리 ${feed.categories.length}개 · '
-          '영상 ${feed.videos.length}개$when$stale',
+          '$regionName · $how · 카테고리 ${feed.categories.length}개 · '
+          '영상 ${feed.videos.length}개$when',
           style: Theme.of(context).textTheme.labelSmall,
         ),
       ),
     );
   }
+}
 
-  Widget _empty(TrendingFeed feed) {
+class _Empty extends StatelessWidget {
+  const _Empty({required this.onCollect});
+  final VoidCallback onCollect;
+
+  @override
+  Widget build(BuildContext context) {
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -212,15 +297,154 @@ class _TrendingScreenState extends ConsumerState<TrendingScreen> {
             ),
             const SizedBox(height: 16),
             FilledButton.icon(
-              onPressed: feed.loading ? null : _collect,
+              onPressed: onCollect,
               icon: const Icon(Icons.download_for_offline),
-              label: Text(feed.loading ? '수집 중…' : '인기 영상 수집'),
+              label: const Text('인기 영상 수집'),
             ),
           ],
         ),
       ),
     );
   }
+}
+
+/// 수집 설정 — region, per-category count and whether to backfill each
+/// category with a view-count search (several API keys, auto-rotated).
+class _CollectSheet extends StatefulWidget {
+  const _CollectSheet({required this.initial, required this.replacing});
+  final TrendingSettings initial;
+  final bool replacing;
+
+  @override
+  State<_CollectSheet> createState() => _CollectSheetState();
+}
+
+class _CollectSheetState extends State<_CollectSheet> {
+  late String _region = widget.initial.region;
+  late int _perCategory = widget.initial.perCategory;
+  late bool _boost = widget.initial.boost;
+  late int? _withinDays = widget.initial.withinDays;
+  late bool _localOnly = widget.initial.localOnly;
+
+  @override
+  Widget build(BuildContext context) {
+    final small = Theme.of(context).textTheme.bodySmall;
+    return SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('인기 영상 수집',
+                style: Theme.of(context)
+                    .textTheme
+                    .titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                const SizedBox(width: 72, child: Text('지역')),
+                DropdownButton<String>(
+                  value: _region,
+                  onChanged: (v) => setState(() => _region = v ?? _region),
+                  items: [
+                    for (final e in kRankingRegions.entries)
+                      DropdownMenuItem(value: e.key, child: Text(e.value)),
+                  ],
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                const SizedBox(width: 72, child: Text('개수')),
+                DropdownButton<int>(
+                  value: _perCategory,
+                  onChanged: (v) => setState(() => _perCategory = v ?? 50),
+                  items: const [
+                    DropdownMenuItem(value: 25, child: Text('카테고리당 25')),
+                    DropdownMenuItem(value: 50, child: Text('카테고리당 50')),
+                    DropdownMenuItem(value: 100, child: Text('카테고리당 100')),
+                  ],
+                ),
+              ],
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              value: _boost,
+              onChanged: (v) => setState(() => _boost = v),
+              title: const Text('조회수 검색으로 보강 (쇼츠 제외)'),
+              subtitle: Text(
+                _boost
+                    ? '카테고리마다 인기차트 + 조회수순 검색으로 채웁니다. 검색은 1회 100 units라 '
+                        '카테고리당 약 100~1,200 units가 듭니다. 키 하나의 하루 한도(10,000)를 '
+                        '넘으면 다음 API 키로 자동 전환해 계속 수집하고, 키를 모두 쓰면 '
+                        '남은 카테고리는 나중에 "이어서 수집"할 수 있습니다.'
+                    : '인기차트만 한 번에 가져옵니다 (카테고리당 약 1 unit). '
+                        '과학기술 같은 좁은 카테고리는 몇 개만 나옵니다.',
+                style: small,
+              ),
+            ),
+            if (_boost) ...[
+              Row(
+                children: [
+                  const SizedBox(width: 72, child: Text('검색 기간')),
+                  DropdownButton<int?>(
+                    value: _withinDays,
+                    onChanged: (v) => setState(() => _withinDays = v),
+                    items: const [
+                      DropdownMenuItem(value: 30, child: Text('최근 30일')),
+                      DropdownMenuItem(value: 90, child: Text('최근 90일')),
+                      DropdownMenuItem(value: 365, child: Text('최근 1년')),
+                      DropdownMenuItem(value: null, child: Text('전체 기간')),
+                    ],
+                  ),
+                ],
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: _localOnly,
+                onChanged: (v) => setState(() => _localOnly = v),
+                title: const Text('국내 영상만'),
+                subtitle: Text('검색 보강분에서 해외 영상을 뺍니다.', style: small),
+              ),
+            ],
+            if (widget.replacing)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text('지금 인기 피드는 새로 모은 영상으로 바뀝니다.', style: small),
+              ),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                icon: const Icon(Icons.download_for_offline),
+                label: const Text('수집 시작'),
+                onPressed: () => Navigator.of(context).pop(TrendingSettings(
+                  region: _region,
+                  perCategory: _perCategory,
+                  boost: _boost,
+                  withinDays: _withinDays,
+                  localOnly: _localOnly,
+                )),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+ValueNotifier<int>? _fontGen;
+
+/// Bumped each time the engine reports new fonts (e.g. a CJK fallback font
+/// finished downloading on web).
+ValueNotifier<int> _fontGeneration() {
+  final existing = _fontGen;
+  if (existing != null) return existing;
+  final gen = ValueNotifier<int>(0);
+  PaintingBinding.instance.systemFonts.addListener(() => gen.value++);
+  return _fontGen = gen;
 }
 
 /// 전체 + one chip per category, with counts of what's currently visible.
@@ -236,35 +460,43 @@ class _CategoryChips extends ConsumerWidget {
     void select(String? id) =>
         ref.read(trendingCategoryProvider.notifier).state = id;
 
-    return SizedBox(
-      height: 44,
-      child: ListView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(right: 6),
-            child: ChoiceChip(
-              label: Text('전체 $total'),
-              showCheckmark: false,
-              selected: selected == null,
-              visualDensity: VisualDensity.compact,
-              onSelected: (_) => select(null),
-            ),
-          ),
-          for (final c in feed.categories)
-            if ((counts[c.id] ?? 0) > 0)
-              Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: ChoiceChip(
-                  label: Text('${c.name} ${counts[c.id]}'),
-                  showCheckmark: false,
-                  selected: selected == c.id,
-                  visualDensity: VisualDensity.compact,
-                  onSelected: (_) => select(selected == c.id ? null : c.id),
-                ),
+    // On web the Korean fallback font can arrive after the first layout and
+    // the chips keep their too-narrow first measurement, clipping labels.
+    // Re-create the row only when the system fonts actually change (keyed by
+    // a font generation), so tapping a chip doesn't reset the scroll.
+    return ValueListenableBuilder<int>(
+      valueListenable: _fontGeneration(),
+      builder: (context, gen, _) => SizedBox(
+        key: ValueKey(gen),
+        height: 44,
+        child: ListView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: ChoiceChip(
+                label: Text('전체 $total'),
+                showCheckmark: false,
+                selected: selected == null,
+                visualDensity: VisualDensity.compact,
+                onSelected: (_) => select(null),
               ),
-        ],
+            ),
+            for (final c in feed.categories)
+              if ((counts[c.id] ?? 0) > 0)
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: ChoiceChip(
+                    label: Text('${c.name} ${counts[c.id]}'),
+                    showCheckmark: false,
+                    selected: selected == c.id,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) => select(selected == c.id ? null : c.id),
+                  ),
+                ),
+          ],
+        ),
       ),
     );
   }
